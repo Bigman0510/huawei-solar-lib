@@ -15,7 +15,7 @@ from tenacity import (
     wait_fixed,
 )
 from tmodbus import AsyncModbusClient, AsyncRtuTransport, AsyncSmartTransport, AsyncTcpTransport
-from tmodbus.exceptions import ModbusConnectionError, ModbusResponseError, TModbusError
+from tmodbus.exceptions import InvalidResponseError, ModbusConnectionError, ModbusResponseError, TModbusError
 from tmodbus.pdu.base import BaseClientPDU
 from tmodbus.utils.crc import calculate_crc16
 
@@ -90,9 +90,11 @@ def log_invalid_response(retry_state: "tenacity.RetryCallState") -> None:
 
 RESPONSE_RETRY_STRATEGY = AsyncRetrying(
     wait=wait_exponential(multiplier=1, min=1, max=10),
-    # Retry up to 3 times on invalid response
+    # Retry up to 3 times on a timeout or an invalid response. An invalid response is usually a
+    # late reply to an earlier request (e.g. from an SDongle that is catching up), so asking
+    # again is the right thing to do rather than failing the whole read.
     stop=stop_after_attempt(3),
-    retry=retry_if_exception_type(TimeoutError),
+    retry=retry_if_exception_type((TimeoutError, InvalidResponseError)),
     reraise=True,
     after=log_invalid_response,
 )
