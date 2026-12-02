@@ -2,8 +2,8 @@
 
 import asyncio
 import logging
-from time import monotonic
 from collections.abc import Awaitable, Callable
+from time import monotonic
 from typing import Literal, TypeVar
 
 import tenacity
@@ -102,11 +102,12 @@ def log_invalid_response(retry_state: "tenacity.RetryCallState") -> None:
 
 RESPONSE_RETRY_STRATEGY = AsyncRetrying(
     wait=wait_exponential(multiplier=1, min=1, max=10),
-    # Retry up to 3 times on a timeout or an invalid response. An invalid response is usually a
-    # late reply to an earlier request (e.g. from an SDongle that is catching up), so asking
-    # again is the right thing to do rather than failing the whole read.
+    # Retry up to 3 times on a timeout, an invalid response or a busy reply. An invalid response
+    # is usually a late reply to an earlier request (e.g. from an SDongle that is catching up),
+    # and "busy" (Modbus exception 0x06) means "ask again later", so asking again is the right
+    # thing to do rather than failing the whole read.
     stop=stop_after_attempt(3),
-    retry=retry_if_exception_type((TimeoutError, InvalidResponseError)),
+    retry=retry_if_exception_type((TimeoutError, InvalidResponseError, ServerDeviceBusyError)),
     reraise=True,
     after=log_invalid_response,
 )

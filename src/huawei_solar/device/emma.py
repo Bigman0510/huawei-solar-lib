@@ -1,13 +1,12 @@
 """Huawei EMMA (SmartHEMS) device support."""
 
 import logging
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from huawei_solar import register_names as rn
 from huawei_solar import register_values as rv
-from huawei_solar.exceptions import ReadException
+from huawei_solar.exceptions import ReadException, raise_if_transient, suppress_unsupported_read
 from huawei_solar.register_definitions import Result
 
 from .base import HuaweiSolarDevice
@@ -53,7 +52,7 @@ class EMMADevice(HuaweiSolarDevice):
 
         self.model_name = (await self.client.get(rn.EMMA_MODEL)).value
 
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             local_time_result = await self.client.get(rn.EMMA_LOCAL_TIME)
             system_time_result = await self.client.get(rn.EMMA_SYSTEM_TIME)
             if local_time_result.value is not None and system_time_result.value is not None:
@@ -71,7 +70,8 @@ class EMMADevice(HuaweiSolarDevice):
             ess_supported = True
             if rated_capacity is not None and rated_capacity > 0:
                 return True
-        except ReadException:
+        except ReadException as err:
+            raise_if_transient(err)
             _LOGGER.debug("EMMA rated ESS capacity not supported by device %d", self.client.unit_id)
 
         try:
@@ -79,7 +79,8 @@ class EMMADevice(HuaweiSolarDevice):
             ess_supported = True
             if soc is not None:
                 return True
-        except ReadException:
+        except ReadException as err:
+            raise_if_transient(err)
             _LOGGER.debug("EMMA state of capacity not supported by device %d", self.client.unit_id)
 
         # If neither 30706 nor the ESS telemetry registers are supported, assume a battery may be present
@@ -92,7 +93,8 @@ class EMMADevice(HuaweiSolarDevice):
         try:
             battery_type = (await self.client.get(rn.EMMA_BATTERY_PRODUCT_MODEL)).value
             self.battery_type = battery_type if battery_type is not None else rv.StorageProductModel.NONE
-        except ReadException:
+        except ReadException as err:
+            raise_if_transient(err)
             _LOGGER.debug("EMMA battery product model not supported by device %d", self.client.unit_id)
             self.battery_type = rv.StorageProductModel.NONE
             model_supported = False
@@ -105,7 +107,8 @@ class EMMADevice(HuaweiSolarDevice):
         feature_mask_30164: rv.EmmaFeatureMask30164 | None = None
         try:
             feature_mask_30164 = (await self.client.get(rn.EMMA_FEATURE_MASK_30164)).value
-        except ReadException:
+        except ReadException as err:
+            raise_if_transient(err)
             _LOGGER.debug("EMMA feature mask 30164 not supported by device %d", self.client.unit_id)
 
         if feature_mask_30164 is not None:
@@ -131,7 +134,8 @@ class EMMADevice(HuaweiSolarDevice):
         try:
             await self.client.get(rn.EMMA_CAPACITY_CONTROL_MODE)
             self.supports_capacity_control = True
-        except ReadException:
+        except ReadException as err:
+            raise_if_transient(err)
             _LOGGER.debug("EMMA capacity control not supported by device %d", self.client.unit_id)
             self.supports_capacity_control = False
 

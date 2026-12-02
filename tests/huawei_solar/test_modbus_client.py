@@ -7,9 +7,10 @@ import huawei_solar.register_names as rn
 import huawei_solar.register_values as rv
 import pytest
 from huawei_solar.exceptions import ConnectionInterruptedException, DecodeError, ReadException
-from huawei_solar.modbus_client import AsyncHuaweiSolarClient, TimeoutAwareSmartTransport
+from huawei_solar.modbus_client import RESPONSE_RETRY_STRATEGY, AsyncHuaweiSolarClient, TimeoutAwareSmartTransport
 from huawei_solar.register_values import GridCode
 from tmodbus.exceptions import (
+    IllegalDataAddressError,
     IllegalDataValueError,
     InvalidResponseError,
     ModbusConnectionError,
@@ -103,6 +104,34 @@ async def test_quiet_period_disabled() -> None:
         await transport._reconnect_send_and_receive(1, MagicMock())
 
     sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ServerDeviceBusyError(0x03), TimeoutError(), InvalidResponseError("bad count", response_bytes=b"")],
+)
+async def test_response_retry_strategy_retries_transient_errors(error: Exception) -> None:
+    """Busy replies are retried like timeouts and mismatched replies."""
+    call = AsyncMock(side_effect=[error, "ok"])
+
+    assert await _call_with_response_retries(call) == "ok"
+    assert call.await_count == 2
+
+
+async def _call_with_response_retries(call: AsyncMock) -> object:
+    async for attempt in RESPONSE_RETRY_STRATEGY.copy(sleep=AsyncMock()):
+        with attempt:
+            return await call()
+    return None
+
+
+async def test_response_retry_strategy_does_not_retry_other_errors() -> None:
+    call = AsyncMock(side_effect=IllegalDataAddressError(0x03))
+
+    with pytest.raises(IllegalDataAddressError):
+        await _call_with_response_retries(call)
+
+    assert call.await_count == 1
 
 
 def test_quiet_period_rejects_negative() -> None:

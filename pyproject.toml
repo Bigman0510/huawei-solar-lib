@@ -30,7 +30,7 @@ classifiers = [
 
 ]
 
-version = "3.2.4.post2"
+version = "3.2.4.post3"
 
 dependencies = ["tmodbus[async-serial]>=0.5"]
 

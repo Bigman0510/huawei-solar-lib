@@ -1,11 +1,10 @@
 """Huawei SmartLogger device support."""
 
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from huawei_solar import register_names as rn
-from huawei_solar.exceptions import ReadException
+from huawei_solar.exceptions import suppress_unsupported_read
 from huawei_solar.register_definitions import Result
 
 from .base import HuaweiSolarDevice
@@ -29,11 +28,11 @@ class SmartLoggerDevice(HuaweiSolarDevice):
         self.serial_number = esn_result.value
         # model_name is already set by create_device_instance() via constructor
 
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self._time_zone = (await self.client.get(rn.SMARTLOGGER_TIME_ZONE)).value
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self._dst_state = (await self.client.get(rn.SMARTLOGGER_DST_STATE)).value
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self._dst_offset = (await self.client.get(rn.SMARTLOGGER_DST_OFFSET)).value
         self._update_matched_timezone()
 

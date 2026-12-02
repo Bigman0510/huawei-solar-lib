@@ -1,7 +1,6 @@
 """Higher-level access to Huawei Solar inverters."""
 
 import logging
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -10,6 +9,8 @@ from huawei_solar import register_values as rv
 from huawei_solar.exceptions import (
     HuaweiSolarException,
     ReadException,
+    raise_if_transient,
+    suppress_unsupported_read,
 )
 from huawei_solar.files import (
     OptimizerRealTimeData,
@@ -105,13 +106,13 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
         self._pv_registers = _compute_pv_registers(self.pv_string_count)
 
         # some inverters throw an IllegalAddress exception when accessing this address
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self.has_optimizers = (await self.client.get(rn.NB_OPTIMIZERS)).value
 
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self.battery_1_type = (await self.client.get(rn.STORAGE_UNIT_1_PRODUCT_MODEL)).value
 
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self.battery_2_type = (await self.client.get(rn.STORAGE_UNIT_2_PRODUCT_MODEL)).value
 
         if (
@@ -133,7 +134,8 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
                 feature_mask_3 & rv.FeatureMask3.COMMUNICATION_FAIL_ACTIVE_POWER_DERATING
             )
             self.supports_active_power_limitation_mode = self.supports_active_power_fail_safe
-        except ReadException:
+        except ReadException as err:
+            raise_if_transient(err)
             _LOGGER.debug("Feature mask 3 not supported by device %d", self.client.unit_id)
             feature_mask_3 = rv.FeatureMask3(0)
             self.supports_active_power_fail_safe = False
@@ -143,7 +145,7 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
 
         await self._populate_battery_feature_support(feature_mask_3)
 
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self.power_meter_online = (await self.client.get(rn.METER_STATUS)).value == rv.MeterStatus.NORMAL
 
         # Caveat: if the inverter is in offline mode, and the power meter is thus offline,
@@ -152,9 +154,9 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
             self.power_meter_type = (await self.client.get(rn.METER_TYPE)).value
 
         # reading these registers fails on some firmware versions (cfr. https://github.com/wlcrs/huawei_solar/issues/1264)
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self._dst = (await self.client.get(rn.DAYLIGHT_SAVING_TIME)).value
-        with suppress(ReadException):
+        with suppress_unsupported_read():
             self._time_zone = (await self.client.get(rn.TIME_ZONE)).value
         self._update_matched_timezone()
 
@@ -162,7 +164,8 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
         """Read a feature mask register, returning None if unsupported or invalid."""
         try:
             result = await self.client.get(register_name)
-        except ReadException:
+        except ReadException as err:
+            raise_if_transient(err)
             _LOGGER.debug("Feature mask %s not supported by device %d", register_name, self.client.unit_id)
             return None
         return result.value if isinstance(result.value, int) else None
@@ -172,6 +175,7 @@ class SUN2000Device(HuaweiSolarDeviceWithLogin):
         try:
             result = await self.client.get(register_name)
         except ReadException as err:
+            raise_if_transient(err)
             _LOGGER.debug(
                 "Register %s not readable on device %d: %s",
                 register_name,

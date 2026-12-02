@@ -1,6 +1,7 @@
 """Tests for the SUN2000Device class."""
 
 import struct
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
@@ -11,6 +12,7 @@ from huawei_solar.exceptions import ConnectionInterruptedException, ReadExceptio
 from huawei_solar.files import ActiveAlarmsDataFile, HistoryAlarmsDataFile, PerformanceRequestType
 from huawei_solar.register_values import StorageProductModel
 from huawei_solar.registers import REGISTERS
+from tmodbus.exceptions import IllegalDataAddressError, InvalidResponseError, ServerDeviceBusyError
 
 from huawei_solar import register_names as rn
 from huawei_solar.device import EMMADevice, SUN2000Device
@@ -592,6 +594,74 @@ async def test_populate_additional_fields_meter_queried_only_once(
     assert sun2000_device.power_meter_type == rv.MeterType.THREE_PHASE
     assert queried_registers.count(rn.METER_STATUS) == 1
     assert queried_registers.count(rn.METER_TYPE) == 1
+
+
+def _busy_read_exception() -> ReadException:
+    return ReadException("busy", modbus_exception_code=ServerDeviceBusyError.error_code)
+
+
+def _mismatched_read_exception() -> ReadException:
+    err = ReadException("mismatch")
+    err.__cause__ = InvalidResponseError("Invalid register count: expected 1, got 52", response_bytes=b"")
+    return err
+
+
+@pytest.mark.parametrize("transient_error", [_busy_read_exception, _mismatched_read_exception])
+@pytest.mark.parametrize(
+    "failing_register",
+    [
+        rn.STORAGE_UNIT_1_PRODUCT_MODEL,  # suppress_unsupported_read() probe
+        rn.FEATURE_MASK_3,  # explicit except block
+        rn.FEATURE_MASK_30308,  # _read_feature_mask()
+        rn.METER_STATUS,
+    ],
+)
+async def test_populate_additional_fields_transient_error_fails_setup(
+    sun2000_device: SUN2000Device,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_register: rn.RegisterName,
+    transient_error: Callable[[], ReadException],
+) -> None:
+    """A busy or mismatched reply while probing features fails setup instead of disabling the feature."""
+
+    async def mock_get_multiple(names: list[rn.RegisterName]) -> list[Result[str]]:
+        return [Result("SN123", None), Result("PN123", None), Result("V100", None), Result("V100", None)]
+
+    async def mock_client_get(name: rn.RegisterName) -> Result[Any]:
+        if name == failing_register:
+            raise transient_error()
+        if name == rn.NB_PV_STRINGS:
+            return Result(2, None)
+        raise ReadException(_READ_FAILED_MSG, modbus_exception_code=IllegalDataAddressError.error_code)
+
+    monkeypatch.setattr(sun2000_device.client, "get_multiple", mock_get_multiple)
+    monkeypatch.setattr(sun2000_device.client, "get", mock_client_get)
+
+    with pytest.raises(ReadException):
+        await sun2000_device._populate_additional_fields()
+
+
+async def test_populate_additional_fields_unsupported_registers_still_tolerated(
+    sun2000_device: SUN2000Device,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Registers the inverter rejects are still treated as unsupported features."""
+
+    async def mock_get_multiple(names: list[rn.RegisterName]) -> list[Result[str]]:
+        return [Result("SN123", None), Result("PN123", None), Result("V100", None), Result("V100", None)]
+
+    async def mock_client_get(name: rn.RegisterName) -> Result[Any]:
+        if name == rn.NB_PV_STRINGS:
+            return Result(2, None)
+        raise ReadException(_READ_FAILED_MSG, modbus_exception_code=IllegalDataAddressError.error_code)
+
+    monkeypatch.setattr(sun2000_device.client, "get_multiple", mock_get_multiple)
+    monkeypatch.setattr(sun2000_device.client, "get", mock_client_get)
+
+    await sun2000_device._populate_additional_fields()
+
+    assert sun2000_device.power_meter_online is False
+    assert sun2000_device.supports_active_power_fail_safe is False
 
 
 @pytest.mark.parametrize(
