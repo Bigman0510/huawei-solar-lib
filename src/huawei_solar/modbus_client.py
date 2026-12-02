@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from time import monotonic
 from collections.abc import Awaitable, Callable
 from typing import Literal, TypeVar
 
@@ -15,7 +16,13 @@ from tenacity import (
     wait_fixed,
 )
 from tmodbus import AsyncModbusClient, AsyncRtuTransport, AsyncSmartTransport, AsyncTcpTransport
-from tmodbus.exceptions import InvalidResponseError, ModbusConnectionError, ModbusResponseError, TModbusError
+from tmodbus.exceptions import (
+    InvalidResponseError,
+    ModbusConnectionError,
+    ModbusResponseError,
+    ServerDeviceBusyError,
+    TModbusError,
+)
 from tmodbus.pdu.base import BaseClientPDU
 from tmodbus.utils.crc import calculate_crc16
 
@@ -45,6 +52,11 @@ DEFAULT_SCAN_TIMEOUT = 5  # short timeout for scanning — responding devices re
 DEFAULT_WAIT_AFTER_CONNECT = 1.0
 DEFAULT_COOLDOWN_TIME = 0.05
 DEFAULT_MAX_CONSECUTIVE_TIMEOUTS = 5
+# After a timeout, busy reply or mismatched reply, send nothing for this long. An SDongle that gave
+# up waiting on RS485 still receives the inverter's late reply, and attaches it to whichever
+# request it is relaying next. Staying quiet lets that reply arrive with no request pending so it
+# is dropped instead of being decoded as the answer to the next read.
+DEFAULT_QUIET_PERIOD_AFTER_ERROR = 3.0
 WAIT_FOR_CONNECTION_TIMEOUT = 5
 WAIT_FOR_LOGIN_TIMEOUT = 5
 
@@ -108,13 +120,21 @@ SCAN_RESPONSE_RETRY_STRATEGY = AsyncRetrying(
 
 
 class TimeoutAwareSmartTransport(AsyncSmartTransport):
-    """Smart transport that forces a reconnect after repeated timeouts."""
+    """Smart transport that forces a reconnect after repeated timeouts.
+
+    It also holds off sending after a timeout, busy or mismatched reply (see
+    DEFAULT_QUIET_PERIOD_AFTER_ERROR), so a gateway that is out of step with its serial bus can
+    drain the late reply instead of handing it to the next request.
+    """
+
+    QUIET_PERIOD_TRIGGERS: tuple[type[Exception], ...] = (TimeoutError, InvalidResponseError, ServerDeviceBusyError)
 
     def __init__(  # noqa: PLR0913
         self,
         base_transport: AsyncTcpTransport | AsyncRtuTransport,
         *,
         consecutive_timeouts_before_reconnect: int = DEFAULT_MAX_CONSECUTIVE_TIMEOUTS,
+        quiet_period_after_error: float = DEFAULT_QUIET_PERIOD_AFTER_ERROR,
         wait_between_requests: float = 0.0,
         wait_after_connect: float = 0.0,
         auto_reconnect: bool | AsyncRetrying = True,
@@ -125,8 +145,13 @@ class TimeoutAwareSmartTransport(AsyncSmartTransport):
         retry_on_device_failure: bool = False,
     ) -> None:
         """Initialize the timeout-aware smart transport."""
+        if quiet_period_after_error < 0:
+            msg = "quiet_period_after_error must not be negative"
+            raise ValueError(msg)
         self.consecutive_timeouts_before_reconnect = consecutive_timeouts_before_reconnect
         self._consecutive_timeouts = 0
+        self.quiet_period_after_error = quiet_period_after_error
+        self._quiet_until: float | None = None
         super().__init__(
             base_transport,
             wait_between_requests=wait_between_requests,
@@ -143,6 +168,32 @@ class TimeoutAwareSmartTransport(AsyncSmartTransport):
         """Reconnect to the Modbus device and reset consecutive timeouts."""
         await super()._do_auto_reconnect()
         self._consecutive_timeouts = 0
+
+    async def _reconnect_send_and_receive(self, unit_id: int, pdu: BaseClientPDU[RT]) -> RT:
+        """Send one attempt, first waiting out any quiet period left by an earlier error.
+
+        This runs for every attempt, retries included, while the communication lock is held, so
+        no other request can slip out during the quiet period.
+        """
+        if self._quiet_until is not None:
+            remaining = self._quiet_until - monotonic()
+            self._quiet_until = None
+            if remaining > 0:
+                _LOGGER.debug("Staying quiet for %.1fs so a late reply can drain before the next request", remaining)
+                await asyncio.sleep(remaining)
+
+        try:
+            return await super()._reconnect_send_and_receive(unit_id, pdu)
+        except self.QUIET_PERIOD_TRIGGERS as err:
+            if self.quiet_period_after_error > 0:
+                _LOGGER.debug(
+                    "%s from unit %d; holding off the next request for %.1fs",
+                    type(err).__name__,
+                    unit_id,
+                    self.quiet_period_after_error,
+                )
+                self._quiet_until = monotonic() + self.quiet_period_after_error
+            raise
 
     async def send_and_receive(self, unit_id: int, pdu: BaseClientPDU[RT]) -> RT:
         """Send a request and force a reconnect after repeated timeouts."""
@@ -392,6 +443,8 @@ def create_scan_client(
         wait_between_requests=wait_between_requests,
         response_retry_strategy=SCAN_RESPONSE_RETRY_STRATEGY,
         consecutive_timeouts_before_reconnect=consecutive_timeouts_before_reconnect,
+        # Absent unit IDs time out by design while scanning; don't add a pause after each one.
+        quiet_period_after_error=0,
     )
     return AsyncHuaweiSolarClient(smart_transport, unit_id=unit_id)
 

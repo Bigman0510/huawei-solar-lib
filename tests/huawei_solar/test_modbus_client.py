@@ -9,7 +9,12 @@ import pytest
 from huawei_solar.exceptions import ConnectionInterruptedException, DecodeError, ReadException
 from huawei_solar.modbus_client import AsyncHuaweiSolarClient, TimeoutAwareSmartTransport
 from huawei_solar.register_values import GridCode
-from tmodbus.exceptions import IllegalDataValueError, ModbusConnectionError
+from tmodbus.exceptions import (
+    IllegalDataValueError,
+    InvalidResponseError,
+    ModbusConnectionError,
+    ServerDeviceBusyError,
+)
 from tmodbus.transport.async_smart import AsyncSmartTransport
 
 
@@ -31,6 +36,78 @@ async def test_timeout_aware_transport_forces_reconnect_after_threshold() -> Non
         assert transport._must_reconnect
 
     assert send_and_receive.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), InvalidResponseError("bad count", response_bytes=b""), ServerDeviceBusyError(0x03)],
+)
+async def test_quiet_period_after_error(error: Exception) -> None:
+    """After a timeout, busy or mismatched reply, the next request waits out the quiet period."""
+    transport = TimeoutAwareSmartTransport(MagicMock(), quiet_period_after_error=3.0)
+
+    with (
+        patch.object(
+            AsyncSmartTransport,
+            "_reconnect_send_and_receive",
+            AsyncMock(side_effect=[error, "ok"]),
+        ),
+        patch("huawei_solar.modbus_client.monotonic", side_effect=[100.0, 101.0]),
+        patch("huawei_solar.modbus_client.asyncio.sleep", AsyncMock()) as sleep,
+    ):
+        with pytest.raises(type(error)):
+            await transport._reconnect_send_and_receive(1, MagicMock())
+        sleep.assert_not_awaited()
+
+        assert await transport._reconnect_send_and_receive(1, MagicMock()) == "ok"
+
+    # error at t=100 -> quiet until t=103; next request at t=101 waits the remaining 2s
+    sleep.assert_awaited_once_with(2.0)
+    assert transport._quiet_until is None
+
+
+async def test_no_quiet_period_after_success_or_other_errors() -> None:
+    """Successful replies and unrelated errors do not delay the next request."""
+    transport = TimeoutAwareSmartTransport(MagicMock(), quiet_period_after_error=3.0)
+
+    with (
+        patch.object(
+            AsyncSmartTransport,
+            "_reconnect_send_and_receive",
+            AsyncMock(side_effect=["ok", IllegalDataValueError(0x03), "ok"]),
+        ),
+        patch("huawei_solar.modbus_client.asyncio.sleep", AsyncMock()) as sleep,
+    ):
+        await transport._reconnect_send_and_receive(1, MagicMock())
+        with pytest.raises(IllegalDataValueError):
+            await transport._reconnect_send_and_receive(1, MagicMock())
+        await transport._reconnect_send_and_receive(1, MagicMock())
+
+    sleep.assert_not_awaited()
+
+
+async def test_quiet_period_disabled() -> None:
+    """A quiet period of 0 disables the hold-off."""
+    transport = TimeoutAwareSmartTransport(MagicMock(), quiet_period_after_error=0)
+
+    with (
+        patch.object(
+            AsyncSmartTransport,
+            "_reconnect_send_and_receive",
+            AsyncMock(side_effect=[TimeoutError(), "ok"]),
+        ),
+        patch("huawei_solar.modbus_client.asyncio.sleep", AsyncMock()) as sleep,
+    ):
+        with pytest.raises(TimeoutError):
+            await transport._reconnect_send_and_receive(1, MagicMock())
+        await transport._reconnect_send_and_receive(1, MagicMock())
+
+    sleep.assert_not_awaited()
+
+
+def test_quiet_period_rejects_negative() -> None:
+    with pytest.raises(ValueError, match="quiet_period_after_error"):
+        TimeoutAwareSmartTransport(MagicMock(), quiet_period_after_error=-1)
 
 
 async def test_get_model_name(huawei_solar: AsyncHuaweiSolarClient) -> None:
